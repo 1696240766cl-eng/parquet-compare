@@ -1,0 +1,9 @@
+# parquet_compare bundle：注册一个 Host 工具，实际对比由工作区 parquet_compare Python 包完成。
+- insert:
+    - id: tool-parquet-compare
+      name: '@local/dsh-tool-parquet-compare'
+      config:
+        # 留空 = 自动探测（config.python > DSH_PARQUET_COMPARE_PYTHON > 工作区 .venv-parquet-compare > PATH）
+        python: ''
+        moduleDir: ''
+        timeoutMs: 600000

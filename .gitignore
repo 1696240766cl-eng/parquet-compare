@@ -1,0 +1,20 @@
+# Python / venv
+.venv-parquet-compare/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 插件运行临时目录
+.parquet-compare-tmp-*/
+.parquet-compare-ui-*/
+pc-tests-*/
+
+# 报告与本地数据（按需保留）
+reports/
+
+# 与插件无关的本地文件（不纳入仓库）
+pkl2parquet.py
+build_docx.py
+pkl转parquet方案.zip
+pkl转parquet加速方案.docx
+pkl转parquet加速方案.md

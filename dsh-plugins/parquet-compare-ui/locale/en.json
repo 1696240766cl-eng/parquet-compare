@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Parquet Data Compare",
+    "description": "Adds a Data Compare panel: point at the golden (original code) and candidate directories and check row/column consistency."
+  }
+}

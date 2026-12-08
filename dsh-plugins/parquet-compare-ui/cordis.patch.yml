@@ -1,0 +1,11 @@
+# Parquet 数据对比面板 bundle：
+#   - Host 行：注册 /parquet-compare/run HTTP 接口（调用工作区 Python 包执行对比）
+#   - Client 行（本 package 的 ./client）：侧边栏图标 + 主面板
+- insert:
+    - id: parquet-compare-ui
+      name: '@local/dsh-parquet-compare-ui'
+      config:
+        # 留空 = 自动探测（config.python > DSH_PARQUET_COMPARE_PYTHON > 工作区 .venv-parquet-compare > PATH）
+        python: ''
+        moduleDir: ''
+        timeoutMs: 1800000

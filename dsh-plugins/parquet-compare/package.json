@@ -1,0 +1,15 @@
+{
+  "name": "@local/dsh-tool-parquet-compare",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "parquet 双份数据一致性对比工具：金标=原始代码产出，逐行逐列校验 schema/类型/值。",
+  "exports": {
+    ".": "./index.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
