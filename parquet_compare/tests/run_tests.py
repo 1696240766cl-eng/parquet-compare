@@ -90,7 +90,8 @@ def test_nan_equal_default() -> None:
     write(c / "x.parquet", t)
     check(compare_paths(g, c).consistent, "NaN 默认应视为相等")
 
-    report = compare_paths(g, c, CompareOptions(nan_equal=False))
+    # 字节级相同的文件会被快速路径判为一致；这里专门验证值比较语义，关掉快速路径
+    report = compare_paths(g, c, CompareOptions(nan_equal=False, fast_path=False))
     check(not report.consistent, "关闭 NaN 相等后应不一致")
     check(report.total_value_diffs == 1, f"NaN vs NaN 关闭相等后应记 1 处值差异，"
           f"实际值={report.total_value_diffs} null={report.total_null_diffs}")
@@ -295,6 +296,161 @@ def test_json_report_write_failure_keeps_verdict() -> None:
     import json as _json
     data = _json.loads(good.read_text(encoding="utf-8"))
     check(data["consistent"] is True, "JSON 报告结论应为一致")
+
+
+# --------------------------------------------------------------------------- #
+# 大数据场景：快速路径 / 并行 / 数据集级对齐
+# --------------------------------------------------------------------------- #
+def test_fast_path_skips_identical_files() -> None:
+    g, c = pair("fastpath")
+    t = table(pa.array([1, 2, 3], type=pa.int64()), names=["a"])
+    for name in ("p1.parquet", "p2.parquet"):
+        write(g / name, t)
+        write(c / name, t)
+    report = compare_paths(g, c, CompareOptions(fast_path=True))
+    check(report.consistent, "字节相同应一致")
+    check(report.identical_files == 2, f"应跳过 2 个相同文件，实际 {report.identical_files}")
+    report = compare_paths(g, c, CompareOptions(fast_path=False))
+    check(report.consistent and report.identical_files == 0, "关闭快速路径后仍应一致")
+
+
+def test_parallel_file_pairs() -> None:
+    g, c = pair("parallel")
+    for index in range(6):
+        t = table(pa.array([index, index + 1], type=pa.int64()), names=["a"])
+        write(g / f"p{index}.parquet", t)
+        values = [index, index + 1]
+        if index == 4:
+            values[1] = 999
+        write(c / f"p{index}.parquet", table(pa.array(values, type=pa.int64()), names=["a"]))
+    report = compare_paths(g, c, CompareOptions(workers=4, fast_path=True))
+    check(report.files_compared == 6, f"应对比 6 对，实际 {report.files_compared}")
+    check(report.total_value_diffs == 1, f"应有 1 处差异，实际 {report.total_value_diffs}")
+    check(not report.consistent, "应不一致")
+
+
+def test_multiset_ignores_row_order_and_layout() -> None:
+    g, c = pair("multiset")
+    write(
+        g / "all.parquet",
+        table(pa.array([1, 2, 3], type=pa.int64()), names=["id"]),
+    )
+    # 候选：行顺序变化 + 拆成两个文件
+    write(c / "a.parquet", table(pa.array([3], type=pa.int64()), names=["id"]))
+    write(c / "b.parquet", table(pa.array([1, 2], type=pa.int64()), names=["id"]))
+
+    position = compare_paths(g, c)
+    check(not position.consistent, "position 模式下行序/文件变化应不一致")
+
+    multiset = compare_paths(g, c, CompareOptions(align="multiset"))
+    check(multiset.consistent, f"multiset 模式应一致，error={multiset.error}")
+    check(multiset.rows_only_golden == 0 and multiset.rows_only_candidate == 0, "不应有行差异")
+
+
+def test_multiset_detects_row_diffs() -> None:
+    g, c = pair("multiset-diff")
+    write(g / "x.parquet", table(pa.array([1, 2, 3], type=pa.int64()), names=["id"]))
+    write(c / "x.parquet", table(pa.array([1, 2, 4], type=pa.int64()), names=["id"]))
+    report = compare_paths(g, c, CompareOptions(align="multiset"))
+    check(not report.consistent, "行差异应判定不一致")
+    check(report.rows_only_golden == 1, f"金标多出 1 行，实际 {report.rows_only_golden}")
+    check(report.rows_only_candidate == 1, f"候选多出 1 行，实际 {report.rows_only_candidate}")
+    check(len(report.diffs) >= 1, "应给出差异样本")
+
+
+def test_multiset_duplicate_rows() -> None:
+    g, c = pair("multiset-dup")
+    write(g / "x.parquet", table(pa.array([1, 1, 2], type=pa.int64()), names=["id"]))
+    write(c / "x.parquet", table(pa.array([1, 2], type=pa.int64()), names=["id"]))
+    report = compare_paths(g, c, CompareOptions(align="multiset"))
+    check(report.rows_only_golden == 1, f"多出一个重复行，实际 {report.rows_only_golden}")
+
+
+def test_key_alignment_reordered() -> None:
+    g, c = pair("key")
+    write(
+        g / "x.parquet",
+        table(pa.array([1, 2, 3], type=pa.int64()), pa.array(["a", "b", "c"]), names=["id", "v"]),
+    )
+    write(
+        c / "x.parquet",
+        table(pa.array([3, 1, 2], type=pa.int64()), pa.array(["c", "a", "X"]), names=["id", "v"]),
+    )
+    report = compare_paths(g, c, CompareOptions(align="key", key_columns=("id",)))
+    check(not report.consistent, "值差异应判定不一致")
+    check(report.rows_only_golden == 0 and report.rows_only_candidate == 0, "行集合应一致")
+    check(report.total_value_diffs == 1, f"应为 1 处值差异，实际 {report.total_value_diffs}")
+    check(report.diffs and report.diffs[0].key and "id=" in report.diffs[0].key, "差异样本应带主键")
+
+
+def test_key_missing_and_extra_rows() -> None:
+    g, c = pair("key-rows")
+    write(g / "x.parquet", table(pa.array([1, 2, 3], type=pa.int64()), names=["id"]))
+    write(c / "x.parquet", table(pa.array([1, 3, 4], type=pa.int64()), names=["id"]))
+    report = compare_paths(g, c, CompareOptions(align="key", key_columns=("id",)))
+    check(report.rows_only_golden == 1, f"应缺少 id=2，实际 {report.rows_only_golden}")
+    check(report.rows_only_candidate == 1, f"应多出 id=4，实际 {report.rows_only_candidate}")
+    check(not report.consistent, "行不一致应判定不一致")
+
+
+def test_key_duplicate_reports_error() -> None:
+    g, c = pair("key-dup")
+    write(g / "x.parquet", table(pa.array([1, 1], type=pa.int64()), names=["id"]))
+    write(c / "x.parquet", table(pa.array([1, 2], type=pa.int64()), names=["id"]))
+    report = compare_paths(g, c, CompareOptions(align="key", key_columns=("id",)))
+    check(not report.consistent, "重复主键应判定失败")
+    check("不唯一" in (report.error or ""), f"应提示主键不唯一，实际: {report.error}")
+
+
+def test_key_null_reports_error() -> None:
+    g, c = pair("key-null")
+    write(g / "x.parquet", table(pa.array([1, None], type=pa.int64()), names=["id"]))
+    write(c / "x.parquet", table(pa.array([1, 2], type=pa.int64()), names=["id"]))
+    report = compare_paths(g, c, CompareOptions(align="key", key_columns=("id",)))
+    check(not report.consistent, "NULL 主键应判定失败")
+    check("NULL" in (report.error or ""), f"应提示主键 NULL，实际: {report.error}")
+
+
+def test_dataset_nested_type_rejected() -> None:
+    g, c = pair("nested-dataset")
+    write(g / "x.parquet", table(pa.array([[1, 2]], type=pa.list_(pa.int64())), names=["a"]))
+    write(c / "x.parquet", table(pa.array([[1, 2]], type=pa.list_(pa.int64())), names=["a"]))
+    report = compare_paths(g, c, CompareOptions(align="multiset"))
+    check(not report.consistent, "嵌套类型应要求改用 position")
+    check("嵌套" in (report.error or ""), f"应提示嵌套类型限制，实际: {report.error}")
+
+
+def test_multiset_ignore_columns() -> None:
+    g, c = pair("multiset-ignore")
+    write(
+        g / "x.parquet",
+        table(pa.array([1, 2], type=pa.int64()), pa.array([10, 20], type=pa.int64()),
+              names=["id", "volatile"]),
+    )
+    write(
+        c / "x.parquet",
+        table(pa.array([1, 2], type=pa.int64()), pa.array([11, 21], type=pa.int64()),
+              names=["id", "volatile"]),
+    )
+    check(not compare_paths(g, c, CompareOptions(align="multiset")).consistent, "易变列不同应不一致")
+    report = compare_paths(
+        g, c, CompareOptions(align="multiset", ignore_columns=("volatile",))
+    )
+    check(report.consistent, f"忽略列后应一致，error={report.error}")
+
+
+def test_cli_dataset_modes() -> None:
+    from parquet_compare.cli import main
+
+    g, c = pair("cli-dataset")
+    write(g / "x.parquet", table(pa.array([1, 2], type=pa.int64()), names=["id"]))
+    write(c / "x.parquet", table(pa.array([2, 1], type=pa.int64()), names=["id"]))
+    check(main([str(g), str(c), "--align", "multiset", "--quiet"]) == 0, "multiset 应一致")
+    check(main([str(g), str(c), "--align", "key", "--quiet"]) == 2, "key 缺少主键应报错")
+    check(
+        main([str(g), str(c), "--align", "key", "--key-cols", "id", "--quiet"]) == 0,
+        "key 模式乱序应一致",
+    )
 
 
 # --------------------------------------------------------------------------- #

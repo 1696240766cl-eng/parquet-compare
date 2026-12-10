@@ -243,6 +243,12 @@ window.__ModuleLoader__.load({
             h(Stat, { label: '行数不一致文件', value: fmt(summary.row_count_mismatch_files) }),
             h(Stat, { label: '值差异', value: fmt(summary.value_diffs) }),
             h(Stat, { label: 'null 差异', value: fmt(summary.null_diffs) }),
+            summary.mode && summary.mode !== 'position'
+              ? h(Stat, { label: '仅金标行', value: fmt(summary.rows_only_golden) })
+              : null,
+            summary.mode && summary.mode !== 'position'
+              ? h(Stat, { label: '仅候选行', value: fmt(summary.rows_only_candidate) })
+              : null,
             h(Stat, { label: '行数 金标 / 候选', value: `${fmt(summary.rows_golden)} / ${fmt(summary.rows_candidate)}` }),
           ),
         ),
@@ -297,11 +303,29 @@ window.__ModuleLoader__.load({
       const [ignoreColumnOrder, setIgnoreColumnOrder] = React.useState(false);
       const [ignoreNullability, setIgnoreNullability] = React.useState(false);
       const [maxSamples, setMaxSamples] = React.useState('20');
+      const [hostModes, setHostModes] = React.useState(['position']);
+      const [align, setAlign] = React.useState('position');
+      const [keyColumns, setKeyColumns] = React.useState('');
       const [running, setRunning] = React.useState(false);
       const [startedAt, setStartedAt] = React.useState(0);
       const [now, setNow] = React.useState(0);
       const [result, setResult] = React.useState(null);
       const [error, setError] = React.useState('');
+
+      React.useEffect(() => {
+        let alive = true;
+        fetch(API + '/health')
+          .then((response) => response.json())
+          .then((data) => {
+            if (alive && Array.isArray(data.modes)) setHostModes(data.modes);
+          })
+          .catch(() => {
+            /* 旧版 Host 没有 modes 字段，保持仅 position */
+          });
+        return () => {
+          alive = false;
+        };
+      }, []);
 
       React.useEffect(() => {
         if (!running) return undefined;
@@ -324,6 +348,10 @@ window.__ModuleLoader__.load({
           setError('请填写金标路径和候选路径');
           return;
         }
+        if (align === 'key' && !keyColumns.trim()) {
+          setError('key 模式需要填写主键列（逗号分隔）');
+          return;
+        }
         setError('');
         setResult(null);
         setRunning(true);
@@ -342,6 +370,8 @@ window.__ModuleLoader__.load({
               ignoreColumnOrder,
               ignoreNullability,
               maxSamples: Number(maxSamples) || 20,
+              align: align !== 'position' ? align : undefined,
+              keyColumns: align === 'key' ? keyColumns.trim() : undefined,
             }),
           });
           const data = await response.json();
@@ -366,6 +396,8 @@ window.__ModuleLoader__.load({
         setIgnoreColumnOrder(false);
         setIgnoreNullability(false);
         setMaxSamples('20');
+        setAlign('position');
+        setKeyColumns('');
         setResult(null);
         setError('');
       };
@@ -422,6 +454,42 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'pcmp-grid' },
+              h(
+                Field,
+                {
+                  label: '对比模式',
+                  hint:
+                    align === 'position'
+                      ? '按文件/位置逐行逐列（输出顺序稳定时用）'
+                      : '数据集级：忽略文件切分与行顺序（需要 DuckDB）',
+                },
+                h(
+                  'select',
+                  {
+                    className: 'pcmp-select',
+                    value: align,
+                    onChange: (event) => setAlign(event.target.value),
+                  },
+                  h('option', { value: 'position' }, 'position（按文件/位置）'),
+                  hostModes.includes('multiset')
+                    ? h('option', { value: 'multiset' }, 'multiset（按行多重集）')
+                    : null,
+                  hostModes.includes('key') ? h('option', { value: 'key' }, 'key（按主键对齐）') : null,
+                ),
+              ),
+              align === 'key'
+                ? h(
+                    Field,
+                    { label: '主键列（逗号分隔）', hint: '要求两侧非空且唯一，如 id,dt' },
+                    h('input', {
+                      className: 'pcmp-input pcmp-mono',
+                      value: keyColumns,
+                      onChange: (event) => setKeyColumns(event.target.value),
+                      placeholder: 'id,dt',
+                      spellCheck: false,
+                    }),
+                  )
+                : null,
               h(
                 Field,
                 { label: '忽略列（逗号分隔）', hint: '如随机 id / 写入时间戳列' },
@@ -521,6 +589,8 @@ window.__ModuleLoader__.load({
                   h('li', null, 'schema：列名、列顺序、Arrow 字段类型（int32≠int64、timestamp 时区/单位、decimal 精度等）、可空性'),
                   h('li', null, '值：逐行逐列；null 对 null 视为相等，NaN 默认视为相等；浮点默认精确比较'),
                   h('li', null, '行数：先比元数据，再逐批流式比对，内存不随总行数增长'),
+                  h('li', null, '大数据模式：multiset 按行多重集、key 按主键对齐，忽略文件切分与行顺序（需要 DuckDB）'),
+                  h('li', null, '性能：字节相同的文件自动跳过解码；position 模式文件对并行读取'),
                 ),
               ),
         ),

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-parquet-compare-ui",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Parquet 数据一致性对比面板：左侧栏入口 + 主面板，输入金标/候选目录即可逐行逐列对比。",
@@ -25,3 +25,4 @@
     }
   }
 }
+

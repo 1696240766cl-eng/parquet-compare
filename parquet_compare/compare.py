@@ -1,27 +1,31 @@
 """Parquet 双份数据一致性对比核心。
 
-用法（库）::
-
-    from parquet_compare import CompareOptions, compare_paths
-    report = compare_paths("golden_dir", "candidate_dir", CompareOptions())
-    print(report.consistent)
+两种对比粒度：
+  1. **position**（默认）：按文件对、按位置逐行逐列比较。适合输出顺序稳定的流水线。
+  2. **key / multiset**：数据集级对比（DuckDB）。适合大数据场景下
+     "行顺序变化 / 分片重排 / 文件切分变化" 的产物，按主键对齐或按行多重集比较。
 
 设计原则:
-  1. **流式**：按 batch 读取，内存只与 batch_size 有关，与总行数无关。
-  2. **逐列向量化**：值比较走 pyarrow.compute，避免逐行 Python 循环；
-     只有 Arrow 不支持的嵌套类型才退化为逐行比较。
-  3. **金标只读**：金标目录不做任何写入/修改。
-  4. **schema 先比**：列名、列顺序、Arrow 类型、可空性不一致都单独报出来，
-     类型不一致的列不再做值比较（避免把类型问题淹没在值差异里）。
+  - 流式：按 batch 读取，内存只与 batch_size 有关（key/multiset 模式由 DuckDB 负责内存控制与落盘）；
+  - 向量化：值比较走 pyarrow.compute，避免逐行 Python 循环；
+  - 金标只读：金标目录不做任何写入；
+  - schema 先比：列名、列顺序、Arrow 类型、可空性不一致单独报出，
+    类型不一致的列不再做值比较；
+  - 快速路径：字节完全相同的文件直接跳过解码（只做哈希）；
+  - 并行：文件对之间可并行（线程池，pyarrow 计算会释放 GIL）。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -67,6 +71,28 @@ class CompareOptions:
     type_mode: str = "exact"
     """exact: Arrow 类型必须完全一致；lossless: string/large_string 等等价族视为一致。"""
 
+    # ---- 大数据场景 ----
+    align: str = "position"
+    """position: 按文件/位置比较；key: 按主键对齐比较；multiset: 按行多重集比较（后两者用 DuckDB）。"""
+
+    key_columns: Sequence[str] = field(default_factory=tuple)
+    """align='key' 时的主键列；要求两侧非空且唯一。"""
+
+    workers: int = 0
+    """position 模式下文件对并行数；0 = 自动（min(CPU, 文件数, 8)）。"""
+
+    fast_path: bool = True
+    """字节完全相同的文件跳过解码（多读一遍文件做哈希，但省掉解压+比较 CPU）。"""
+
+    duckdb_memory: str | None = None
+    """key/multiset 模式 DuckDB 内存上限，如 '4GB'；None 用 DuckDB 默认。"""
+
+    duckdb_temp: str | None = None
+    """key/multiset 模式 DuckDB 溢出临时目录；大表 join/去重需要可写目录。"""
+
+    progress_cb: Callable[[int, int, int, int], None] | None = None
+    """进度回调 (已处理文件数, 总文件数, 金标行数, 候选行数)；仅 position 模式。"""
+
     def __post_init__(self) -> None:
         if self.batch_size <= 0:
             raise ValueError("batch_size 必须为正整数")
@@ -76,15 +102,24 @@ class CompareOptions:
             raise ValueError("max_samples 不能为负")
         if self.type_mode not in ("exact", "lossless"):
             raise ValueError("type_mode 只能是 exact 或 lossless")
+        if self.align not in ("position", "key", "multiset"):
+            raise ValueError("align 只能是 position / key / multiset")
+        if self.align == "key" and not self.key_columns:
+            raise ValueError("align='key' 必须提供 key_columns")
+        if self.align != "key" and self.key_columns:
+            raise ValueError("key_columns 只在 align='key' 时有效")
+        if self.workers < 0:
+            raise ValueError("workers 不能为负")
 
 
 @dataclass
 class Diff:
     file: str
-    kind: str  # schema / row_count / cell / file_missing / file_extra
+    kind: str  # schema / row_count / cell / row / file_missing / file_extra
     detail: str
     column: str | None = None
     row: int | None = None
+    key: str | None = None
     golden: str | None = None
     candidate: str | None = None
 
@@ -96,6 +131,7 @@ class FileResult:
     rows_candidate: int = 0
     columns: int = 0
     schema_ok: bool = True
+    identical: bool = False
     status: str = "ok"  # ok / inconsistent / missing / extra / error
     error: str | None = None
     value_diffs: int = 0
@@ -108,6 +144,7 @@ class Report:
     golden: str
     candidate: str
     options: CompareOptions
+    mode: str = "position"
     files: list[FileResult] = field(default_factory=list)
     column_stats: dict[str, dict[str, int]] = field(default_factory=dict)
     diffs: list[Diff] = field(default_factory=list)  # 具体差异样本（受 max_samples 限制）
@@ -117,21 +154,32 @@ class Report:
     row_count_mismatch_files: int = 0
     cell_diff_files: int = 0
     error_files: int = 0
+    identical_files: int = 0
     total_value_diffs: int = 0
     total_null_diffs: int = 0
+    rows_only_golden: int = 0
+    rows_only_candidate: int = 0
+    dataset_file_count_golden: int = 0
+    dataset_file_count_candidate: int = 0
     rows_golden: int = 0
     rows_candidate: int = 0
     error: str | None = None
 
     @property
     def consistent(self) -> bool:
+        positional = self.mode == "position"
+        files_ok = (
+            not self.file_missing and not self.file_extra and self.error_files == 0
+            if positional
+            else self.error_files == 0
+        )
         return (
             self.error is None
-            and not self.file_missing
-            and not self.file_extra
+            and files_ok
             and self.schema_mismatch_files == 0
             and self.row_count_mismatch_files == 0
-            and self.error_files == 0
+            and self.rows_only_golden == 0
+            and self.rows_only_candidate == 0
             and self.total_value_diffs == 0
             and self.total_null_diffs == 0
         )
@@ -144,6 +192,7 @@ class Report:
         return {
             "golden": self.golden,
             "candidate": self.candidate,
+            "mode": self.mode,
             "options": {
                 "batch_size": self.options.batch_size,
                 "float_tol": self.options.float_tol,
@@ -153,10 +202,16 @@ class Report:
                 "ignore_column_order": self.options.ignore_column_order,
                 "ignore_nullability": self.options.ignore_nullability,
                 "type_mode": self.options.type_mode,
+                "align": self.options.align,
+                "key_columns": list(self.options.key_columns),
+                "workers": self.options.workers,
+                "fast_path": self.options.fast_path,
+                "duckdb_memory": self.options.duckdb_memory,
             },
             "consistent": self.consistent,
             "error": self.error,
             "summary": {
+                "mode": self.mode,
                 "files_compared": self.files_compared,
                 "files_missing": len(self.file_missing),
                 "files_extra": len(self.file_extra),
@@ -164,8 +219,13 @@ class Report:
                 "schema_mismatch_files": self.schema_mismatch_files,
                 "row_count_mismatch_files": self.row_count_mismatch_files,
                 "cell_diff_files": self.cell_diff_files,
+                "identical_files": self.identical_files,
                 "value_diffs": self.total_value_diffs,
                 "null_diffs": self.total_null_diffs,
+                "rows_only_golden": self.rows_only_golden,
+                "rows_only_candidate": self.rows_only_candidate,
+                "dataset_files_golden": self.dataset_file_count_golden,
+                "dataset_files_candidate": self.dataset_file_count_candidate,
                 "rows_golden": self.rows_golden,
                 "rows_candidate": self.rows_candidate,
             },
@@ -178,6 +238,7 @@ class Report:
                     "rows_candidate": f.rows_candidate,
                     "columns": f.columns,
                     "schema_ok": f.schema_ok,
+                    "identical": f.identical,
                     "value_diffs": f.value_diffs,
                     "null_diffs": f.null_diffs,
                     "error": f.error,
@@ -192,7 +253,7 @@ class Report:
 
 
 # --------------------------------------------------------------------------- #
-# 文件发现
+# 文件发现 / 快速路径
 # --------------------------------------------------------------------------- #
 def discover_parquet(root: Path) -> dict[str, Path]:
     """返回 {相对路径: 绝对路径}，相对路径统一用 / 分隔。"""
@@ -203,6 +264,27 @@ def discover_parquet(root: Path) -> dict[str, Path]:
         if path.is_file():
             found[path.relative_to(root).as_posix()] = path
     return found
+
+
+def _file_digest(path: Path, chunk: int = 1 << 20) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(chunk)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _byte_identical(golden: Path, candidate: Path) -> bool:
+    """字节级相同（文件大小不同直接判否，避免无谓哈希）。"""
+    try:
+        if golden.stat().st_size != candidate.stat().st_size:
+            return False
+        return _file_digest(golden) == _file_digest(candidate)
+    except OSError:
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -292,7 +374,6 @@ def _compare_schemas(
     diffs: list[Diff] = []
     schema_ok = True
 
-    # 列名集合差异
     for name in [n for n in g_names if n not in c_names and n not in ignore]:
         schema_ok = False
         diffs.append(Diff(rel, "schema", f"候选缺少列 {name!r}"))
@@ -300,7 +381,6 @@ def _compare_schemas(
         schema_ok = False
         diffs.append(Diff(rel, "schema", f"候选多出列 {name!r}"))
 
-    # 列顺序差异
     common_in_g = [n for n in g_names if n in c_names and n not in ignore]
     common_in_c = [n for n in c_names if n in g_names and n not in ignore]
     if common_in_g != common_in_c and not opts.ignore_column_order:
@@ -318,7 +398,6 @@ def _compare_schemas(
             detail = "列顺序/列集合不一致"
         diffs.append(Diff(rel, "schema", detail))
 
-    # 逐列类型 + 可空性
     g_fields = {f.name: f for f in golden}
     c_fields = {f.name: f for f in candidate}
     pairs: list[tuple[str, str]] = []
@@ -377,7 +456,6 @@ def _bad_mask(a: pa.Array, b: pa.Array, opts: CompareOptions) -> tuple[pa.Array,
         except pa.ArrowNotImplementedError:  # pragma: no cover
             pass
 
-    # 单边 null 一定不一致；双边 null 一致；其余看 raw_ok
     ok = pc.if_else(both_null, pa.scalar(True), raw_ok)
     ok = pc.if_else(one_null, pa.scalar(False), ok)
     ok = pc.fill_null(ok, False)
@@ -434,6 +512,18 @@ def _compare_file(
     report: Report,
 ) -> FileResult:
     result = FileResult(file=rel)
+
+    # 快速路径：字节级相同 → 无需解码
+    if opts.fast_path and _byte_identical(golden_path, candidate_path):
+        pf = pq.ParquetFile(golden_path)
+        result.rows_golden = result.rows_candidate = pf.metadata.num_rows
+        result.columns = len(pf.schema_arrow)
+        result.identical = True
+        result.status = "ok"
+        report.identical_files += 1
+        report.files.append(result)
+        return result
+
     golden_pf = pq.ParquetFile(golden_path)
     candidate_pf = pq.ParquetFile(candidate_path)
 
@@ -461,6 +551,7 @@ def _compare_file(
 
     if not pairs:
         result.status = "inconsistent" if result.diffs else "ok"
+        report.files.append(result)
         return result
 
     g_cols = [g for g, _ in pairs]
@@ -506,6 +597,7 @@ def _compare_file(
         result.error = f"{type(exc).__name__}: {exc}"
         result.status = "error"
         report.error_files += 1
+        report.files.append(result)
         return result
 
     result.value_diffs = sum(per_col_value.values())
@@ -532,7 +624,46 @@ def _compare_file(
             )
         )
     result.status = "inconsistent" if result.diffs else "ok"
+    report.files.append(result)
     return result
+
+
+# --------------------------------------------------------------------------- #
+# 并行合并
+# --------------------------------------------------------------------------- #
+def _new_local(opts: CompareOptions) -> Report:
+    return Report(golden="", candidate="", options=opts, mode=opts.align)
+
+
+def _position_task(rel: str, golden: Path, candidate: Path, opts: CompareOptions) -> Report:
+    local = _new_local(opts)
+    _compare_file(rel, golden, candidate, opts, local)
+    return local
+
+
+def _merge_reports(target: Report, local: Report) -> None:
+    target.files.extend(local.files)
+    target.diffs.extend(local.diffs)
+    target.schema_mismatch_files += local.schema_mismatch_files
+    target.row_count_mismatch_files += local.row_count_mismatch_files
+    target.cell_diff_files += local.cell_diff_files
+    target.error_files += local.error_files
+    target.identical_files += local.identical_files
+    target.total_value_diffs += local.total_value_diffs
+    target.total_null_diffs += local.total_null_diffs
+    for name, stats in local.column_stats.items():
+        mine = target.column_stats.setdefault(
+            name, {"value_diffs": 0, "null_diffs": 0, "files": 0}
+        )
+        for key, value in stats.items():
+            mine[key] = mine.get(key, 0) + value
+
+
+def _resolve_workers(opts: CompareOptions, total: int) -> int:
+    if opts.workers > 0:
+        return max(1, min(opts.workers, total))
+    cpu = os.cpu_count() or 4
+    return max(1, min(total, cpu, 8))
 
 
 # --------------------------------------------------------------------------- #
@@ -547,7 +678,9 @@ def compare_paths(
     opts = options or CompareOptions()
     golden_path = Path(golden)
     candidate_path = Path(candidate)
-    report = Report(golden=str(golden_path), candidate=str(candidate_path), options=opts)
+    report = Report(
+        golden=str(golden_path), candidate=str(candidate_path), options=opts, mode=opts.align
+    )
 
     if not golden_path.exists():
         report.error = f"金标路径不存在: {golden_path}"
@@ -562,21 +695,59 @@ def compare_paths(
         report.error = f"金标路径下没有 parquet 文件: {golden_path}"
         return report
 
+    if opts.align in ("key", "multiset"):
+        from .dataset import compare_dataset
+
+        return compare_dataset(report, g_files, c_files, opts)
+
     report.file_missing = sorted(set(g_files) - set(c_files))
     report.file_extra = sorted(set(c_files) - set(g_files))
 
-    for rel in sorted(set(g_files) & set(c_files)):
-        result = _compare_file(rel, g_files[rel], c_files[rel], opts, report)
-        report.files.append(result)
-        report.rows_golden += result.rows_golden
-        report.rows_candidate += result.rows_candidate
+    pairs = [(rel, g_files[rel], c_files[rel]) for rel in sorted(set(g_files) & set(c_files))]
+    total = len(pairs)
+    workers = _resolve_workers(opts, total)
+    processed = 0
+    last_notify = time.monotonic()
 
-    # 缺失/多余的文件也放进 files 列表，方便 UI/JSON 展示
+    def _notify() -> None:
+        nonlocal processed, last_notify
+        processed += 1
+        if opts.progress_cb is None:
+            return
+        now = time.monotonic()
+        if processed == total or now - last_notify >= 1.0:
+            opts.progress_cb(processed, total, 0, 0)
+            last_notify = now
+
+    if workers <= 1 or total <= 1:
+        for rel, gp, cp in pairs:
+            _compare_file(rel, gp, cp, opts, report)
+            _notify()
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pqcmp") as pool:
+            futures = [
+                pool.submit(_position_task, rel, gp, cp, opts)
+                for rel, gp, cp in pairs
+            ]
+            for future in as_completed(futures):
+                try:
+                    local = future.result()
+                except Exception as exc:  # pragma: no cover - 防御性
+                    report.error_files += 1
+                    report.files.append(
+                        FileResult(file="<unknown>", status="error", error=str(exc))
+                    )
+                    continue
+                _merge_reports(report, local)
+                _notify()
+
+    report.diffs = report.diffs[: opts.max_samples]
+    report.rows_golden = sum(f.rows_golden for f in report.files)
+    report.rows_candidate = sum(f.rows_candidate for f in report.files)
     for rel in report.file_missing:
         report.files.append(FileResult(file=rel, status="missing"))
     for rel in report.file_extra:
         report.files.append(FileResult(file=rel, status="extra"))
-
     return report
 
 

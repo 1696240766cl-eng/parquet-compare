@@ -1,1 +1,4 @@
 pyarrow>=15
+
+# 可选：--align key / --align multiset（数据集级对比）需要
+# duckdb>=1.0

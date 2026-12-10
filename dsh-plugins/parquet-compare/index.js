@@ -68,6 +68,23 @@ const PARAMETERS = {
       type: 'integer',
       description: '每次读取的行数，默认 131072（只影响内存/速度）',
     },
+    align: {
+      type: 'string',
+      description:
+        'position（默认，按文件/位置逐行逐列）/ key（按主键对齐）/ multiset（按行多重集）；key、multiset 为数据集级对比，忽略文件切分与行顺序，需要 duckdb',
+    },
+    key_columns: {
+      type: 'string',
+      description: 'align=key 时的主键列，逗号分隔（要求两侧非空且唯一）',
+    },
+    workers: {
+      type: 'integer',
+      description: 'position 模式文件对并行数；0=自动（min(CPU, 文件数, 8)）',
+    },
+    fast_path: {
+      type: 'boolean',
+      description: '字节完全相同的文件跳过解码，默认 true；传 false 可关闭',
+    },
     json_report: {
       type: 'string',
       description: '可选：把完整 JSON 报告写到该路径',
@@ -247,6 +264,10 @@ export function apply(ctx, rawConfig = {}) {
       if (args.ignore_column_order) cli.push('--ignore-column-order');
       if (args.ignore_nullability) cli.push('--ignore-nullability');
       if (args.type_mode) cli.push('--type-mode', args.type_mode);
+      if (args.align) cli.push('--align', String(args.align));
+      if (args.key_columns) cli.push('--key-cols', String(args.key_columns));
+      if (typeof args.workers === 'number') cli.push('--workers', String(args.workers));
+      if (args.fast_path === false) cli.push('--no-fast-path');
       if (typeof args.float_tol === 'number') cli.push('--float-tol', String(args.float_tol));
       if (args.nan_equal === false) cli.push('--no-nan-equal');
       if (typeof args.max_samples === 'number') cli.push('--max-samples', String(args.max_samples));

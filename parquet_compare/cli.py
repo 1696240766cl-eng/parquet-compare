@@ -42,6 +42,21 @@ def build_parser() -> argparse.ArgumentParser:
                         help="忽略列可空性（nullable）差异")
     parser.add_argument("--type-mode", choices=["exact", "lossless"], default="exact",
                         help="exact=Arrow 类型完全一致；lossless=string/large_string 等等价族视为一致")
+    # ---- 大数据场景 ----
+    parser.add_argument("--align", choices=["position", "key", "multiset"], default="position",
+                        help="position=按文件/位置（默认）；key=按主键对齐；multiset=按行多重集（后两者用 DuckDB，忽略文件切分与行顺序）")
+    parser.add_argument("--key-cols", default="",
+                        help="--align key 时的主键列，逗号分隔（如 id,dt）")
+    parser.add_argument("--workers", type=int, default=0,
+                        help="position 模式文件对并行数；0=自动（min(CPU, 文件数, 8)）")
+    parser.add_argument("--no-fast-path", action="store_true",
+                        help="关闭字节级相同文件的快速跳过（默认开启：字节相同则不解码）")
+    parser.add_argument("--duckdb-memory", default=None,
+                        help="key/multiset 模式 DuckDB 内存上限，如 4GB")
+    parser.add_argument("--duckdb-temp", default=None,
+                        help="key/multiset 模式 DuckDB 溢出临时目录（大表 join/去重需要可写目录）")
+    parser.add_argument("--no-progress", action="store_true",
+                        help="不打印进度")
     parser.add_argument("--json", dest="json_path", default=None,
                         help="把完整报告写成 JSON 文件")
     parser.add_argument("--quiet", action="store_true",
@@ -55,11 +70,19 @@ def render_report(report: Report, opts: CompareOptions, quiet: bool = False) -> 
     if report.error:
         return f"[错误] {report.error}"
 
-    summary = (
-        f"文件: 对比 {report.files_compared} 对 | 缺失 {len(report.file_missing)} | "
-        f"多余 {len(report.file_extra)} | 读取错误 {report.error_files}"
-    )
-    lines.append(summary)
+    if report.mode == "position":
+        lines.append(f"模式: position（按文件/位置逐行逐列）")
+        lines.append(
+            f"文件: 对比 {report.files_compared} 对 | 缺失 {len(report.file_missing)} | "
+            f"多余 {len(report.file_extra)} | 读取错误 {report.error_files} | "
+            f"字节相同跳过 {report.identical_files}"
+        )
+    else:
+        lines.append(f"模式: {report.mode}（数据集级，DuckDB，忽略文件切分与行顺序）")
+        lines.append(
+            f"数据集文件: 金标 {report.dataset_file_count_golden} 个 / "
+            f"候选 {report.dataset_file_count_candidate} 个 | 读取错误 {report.error_files}"
+        )
     lines.append(
         f"行数: 金标 {report.rows_golden:,} | 候选 {report.rows_candidate:,}"
     )
@@ -69,6 +92,10 @@ def render_report(report: Report, opts: CompareOptions, quiet: bool = False) -> 
         f"单元格 {report.total_value_diffs + report.total_null_diffs:,} 处"
         f"（值 {report.total_value_diffs:,} / null {report.total_null_diffs:,}）"
     )
+    if report.mode != "position":
+        lines.append(
+            f"行级差异: 仅金标 {report.rows_only_golden:,} 行 | 仅候选 {report.rows_only_candidate:,} 行"
+        )
 
     if not quiet:
         for f in report.files:
@@ -115,6 +142,8 @@ def _render_diff(d) -> str:
     location = d.file
     if d.row is not None:
         location += f" 行 {d.row:,}"
+    if getattr(d, "key", None):
+        location += f" 键 {d.key}"
     if d.column:
         location += f" 列 {d.column}"
     text = f"{location}: {d.detail}"
@@ -135,6 +164,19 @@ def main(argv: list[str] | None = None) -> int:
     ignore_columns = tuple(
         c.strip() for c in args.ignore_columns.split(",") if c.strip()
     )
+    key_columns = tuple(c.strip() for c in args.key_cols.split(",") if c.strip())
+    if args.align == "key" and not key_columns:
+        print("[错误] --align key 需要同时提供 --key-cols", file=sys.stderr)
+        return EXIT_ERROR
+    if args.align != "key" and key_columns:
+        print("[错误] --key-cols 只在 --align key 时有效", file=sys.stderr)
+        return EXIT_ERROR
+
+    def progress(done: int, total: int, _rg: int, _rc: int) -> None:
+        if args.quiet or args.no_progress:
+            return
+        print(f"\r[进度] 文件 {done}/{total}", end="", file=sys.stderr, flush=True)
+
     opts = CompareOptions(
         batch_size=args.batch_size,
         float_tol=args.float_tol,
@@ -144,11 +186,19 @@ def main(argv: list[str] | None = None) -> int:
         ignore_column_order=args.ignore_column_order,
         ignore_nullability=args.ignore_nullability,
         type_mode=args.type_mode,
+        align=args.align,
+        key_columns=key_columns,
+        workers=args.workers,
+        fast_path=not args.no_fast_path,
+        duckdb_memory=args.duckdb_memory,
+        duckdb_temp=args.duckdb_temp,
+        progress_cb=progress,
     )
 
     print("Parquet 一致性对比")
     print(f"  金标: {Path(args.golden)}")
     print(f"  候选: {Path(args.candidate)}")
+    print(f"  模式: {args.align}" + (f"（主键: {','.join(key_columns)}）" if key_columns else ""))
     print()
 
     try:
@@ -156,6 +206,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n[中断] 用户取消", file=sys.stderr)
         return 130
+    if not args.quiet and not args.no_progress:
+        print(file=sys.stderr)  # 进度行收尾
 
     print(render_report(report, opts, quiet=args.quiet))
 

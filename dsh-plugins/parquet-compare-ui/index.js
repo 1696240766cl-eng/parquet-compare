@@ -203,6 +203,16 @@ export function apply(ctx, rawConfig = {}) {
     if (toBool(input.ignoreColumnOrder)) args.push('--ignore-column-order');
     if (toBool(input.ignoreNullability)) args.push('--ignore-nullability');
     if (input.nanEqual === false) args.push('--no-nan-equal');
+    if (input.align && input.align !== 'position') {
+      args.push('--align', String(input.align));
+      if (String(input.align) === 'key') {
+        if (input.keyColumns) args.push('--key-cols', String(input.keyColumns));
+        if (input.duckdbMemory) args.push('--duckdb-memory', String(input.duckdbMemory));
+        if (input.duckdbTemp) args.push('--duckdb-temp', String(input.duckdbTemp));
+      }
+    }
+    if (typeof input.workers === 'number') args.push('--workers', String(input.workers));
+    if (input.fastPath === false) args.push('--no-fast-path');
 
     const env = {
       ...process.env,
@@ -256,7 +266,14 @@ export function apply(ctx, rawConfig = {}) {
         const sub = url.pathname.slice(ROUTE_PREFIX.length) || '/';
         try {
           if (req.method === 'GET' && (sub === '/' || sub === '/health')) {
-            sendJson(res, 200, { ok: true, service: 'parquet-compare' });
+            sendJson(res, 200, {
+              ok: true,
+              service: 'parquet-compare',
+              version: '0.2.0',
+              modes: ['position', 'key', 'multiset'],
+              fastPath: true,
+              workers: true,
+            });
             return;
           }
           if (req.method === 'POST' && sub === '/run') {
